@@ -139,6 +139,41 @@ def _walk_to_root(device_reg: dr.DeviceRegistry, device_id: str | None, max_hops
     return current
 
 
+def _is_server_device(device_reg: dr.DeviceRegistry, device_id: str | None) -> bool:
+    """Whether a device is core's Portainer *Server* device: the one per
+    config entry (named after the entry's title, model "Server", no parent)
+    that carries core's `server_update` entity. It is not an endpoint and not
+    a container, but it is a root device with portainer entities on it, so
+    anything that finds endpoints by walking entities up to their root has to
+    leave it out."""
+    device = device_reg.async_get(device_id) if device_id else None
+    return device is not None and (device.model or "") == "Server" and not device.via_device_id
+
+
+def _server_container_device(
+    hass: HomeAssistant,
+    entity_reg: er.EntityRegistry,
+    device_reg: dr.DeviceRegistry,
+    server_device_id: str,
+) -> str | None:
+    """The device of the Portainer server container that a Server device
+    stands for: the Container device, under the same config entry, whose image
+    says it is Portainer's server (see _portainer_component). None when there
+    is none or more than one, since then it can't be told which one an update
+    of the Server device would replace."""
+    server = device_reg.async_get(server_device_id)
+    if server is None:
+        return None
+    matches: list[str] = []
+    for config_entry_id in server.config_entries:
+        for device in dr.async_entries_for_config_entry(device_reg, config_entry_id):
+            if device.id == server_device_id or (device.model or "") != "Container":
+                continue
+            if _portainer_component(hass, entity_reg, device.id) == "server" and device.id not in matches:
+                matches.append(device.id)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _device_name(device_reg: dr.DeviceRegistry, device_id: str | None) -> str | None:
     if device_id is None:
         return None
@@ -505,11 +540,22 @@ def _self_update_item(
     state = hass.states.get(entity_id)
     reg_entry = entity_reg.async_get(entity_id)
     device_id = reg_entry.device_id if reg_entry else None
+    # Core's `server_update` entity sits on its Server device, not on the
+    # Portainer container. The update it reports is the server container's, so
+    # the row is about that container (and the host it runs on); when it can't
+    # be found the row has no device and is "apply it on the host".
+    on_server_device = _is_server_device(device_reg, device_id)
+    server_device_id = device_id
+    if on_server_device:
+        device_id = _server_container_device(hass, entity_reg, device_reg, server_device_id)
+        component = "server"
     if component is None:
         component = _portainer_component(hass, entity_reg, device_id)
     if component is None:
         return None
-    root_id = _walk_to_root(device_reg, device_id)
+    root_id = _walk_to_root(device_reg, device_id if device_id else server_device_id)
+    if on_server_device and device_id is None:
+        root_id = server_device_id
     host = _device_name(device_reg, root_id) or "unknown host"
     container_name = _device_name(device_reg, device_id) or (
         state.attributes.get("friendly_name", entity_id) if state else entity_id
@@ -523,6 +569,7 @@ def _self_update_item(
         "component": component,
         "stack_name": _stack_info(device_reg, entity_reg, device_id)[0],
         "stack_device_id": _stack_device_id(device_reg, device_id),
+        "on_server_device": on_server_device,
     }
 
 
@@ -541,7 +588,21 @@ def _find_portainer_self_updates(
         item = _self_update_item(hass, entity_reg, device_reg, entity_id)
         if item is not None:
             found.append(item)
-    return found
+    # Core can report the same Portainer container's update twice: its image
+    # update entity, and the Server device's `server_update`. One row per
+    # container, the server update winning (it compares versions, the image
+    # one compares digests).
+    found.sort(key=lambda i: not i.get("on_server_device"))
+    seen: set[str] = set()
+    unique: list[dict] = []
+    for item in found:
+        container = item.get("device_id")
+        if container is not None:
+            if container in seen:
+                continue
+            seen.add(container)
+        unique.append(item)
+    return unique
 
 
 # ---------------------------------------------------------------------------
@@ -669,7 +730,8 @@ def _discover_endpoint_devices(entity_reg: er.EntityRegistry, device_reg: dr.Dev
         reg_entry = entity_reg.async_get(entity_id)
         device_id = reg_entry.device_id if reg_entry else None
         root_id = _walk_to_root(device_reg, device_id)
-        if root_id:
+        # Core's Server device is a root too, but it is not an endpoint.
+        if root_id and not _is_server_device(device_reg, root_id):
             roots.add(root_id)
     return roots
 
@@ -1409,6 +1471,10 @@ class PortainerUpdatesCoordinator(DataUpdateCoordinator[list[dict]]):
             # _find_portainer_self_updates).
             if _portainer_component(self.hass, entity_reg, device_id) is not None:
                 continue
+            # Core's own `server_update` entity (on its Server device) is the
+            # same thing for Portainer's server.
+            if _is_server_device(device_reg, device_id):
+                continue
 
             # The dashboard applied this update and core's entity never moved:
             # not an update to install again, an endpoint reload to do.
@@ -1788,13 +1854,21 @@ class PortainerTroubleCoordinator(DataUpdateCoordinator[list[dict]]):
         for entity_id, rec in list(self.updates.items()):
             if not self._observe_update(rec, device_reg):
                 del self.updates[entity_id]
-        for entity_id in list(discovered) + [e for e in self.updates if e not in discovered]:
+        # An entity being followed comes first, so a second entity that stands
+        # for the same container never makes a second row.
+        ordered = [e for e in self.updates] + [e for e in discovered if e not in self.updates]
+        rows_for: set[str] = set()
+        for entity_id in ordered:
             rec = self.updates.get(entity_id)
             item = discovered.get(entity_id) or _self_update_item(
                 self.hass, entity_reg, device_reg, entity_id, rec.component if rec else None
             )
             if item is None:
                 continue
+            if item["device_id"] is not None:
+                if item["device_id"] in rows_for:
+                    continue
+                rows_for.add(item["device_id"])
             row = {
                 "kind": "portainer_self_update",
                 "entity": item["entity"],
