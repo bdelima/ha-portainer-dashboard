@@ -269,7 +269,10 @@ update_portainer:
   fields:
     update_entity:
       name: Update entity
-      description: The update.* entity of Portainer's server or agent container.
+      description: >-
+        The update.* entity of Portainer's server or agent container, or core's
+        Portainer server update entity (on the Portainer Server device), which
+        stands for the Portainer server container under the same config entry.
       required: true
       example: update.portainer_image_update
       selector:
