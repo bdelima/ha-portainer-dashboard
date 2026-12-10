@@ -628,6 +628,11 @@ SELF_UPDATE_HEALTH_CHECK_CEILING_SECONDS = 3 * 3600
 # After the new container is seen, how long to wait for core's update entity
 # to turn off before the row stops claiming to be confirming.
 SELF_UPDATE_CONFIRM_SECONDS = 15 * 60
+# Core's Server device `server_update` entity is only refreshed by core every
+# 6 hours, so it keeps saying "update available" long after the update went
+# through. While an update is being confirmed, the dashboard asks core to
+# refresh it (homeassistant.update_entity), at most this often.
+SELF_UPDATE_ENTITY_REFRESH_SECONDS = 30
 # Consecutive new snapshots of core's data that must all show "updater gone,
 # old container still current" before that is called a failure.
 SELF_UPDATE_GONE_SNAPSHOTS = 2
@@ -706,6 +711,7 @@ class _UpdateRecord:
     helper_seen: bool = False
     gone_streak: int = 0
     replaced_mono: float | None = None
+    refresh_asked_mono: float | None = None  # last homeassistant.update_entity request
     state: str = "updating"  # updating | confirming | failed
     progress: str = ""
     reason: str = ""
@@ -1634,6 +1640,46 @@ class PortainerTroubleCoordinator(DataUpdateCoordinator[list[dict]]):
         rec = self.updates.get(entity)
         return rec is not None and rec.state in ("updating", "confirming")
 
+    def _server_entity_needs_refresh(
+        self, rec: _UpdateRecord, entity_reg: er.EntityRegistry, device_reg: dr.DeviceRegistry
+    ) -> bool:
+        """Whether to ask core to refresh a followed update's entity now.
+
+        True only for core's Server device `server_update` entity, only while
+        the update is being confirmed (the new container is running), only
+        while the entity still says an update is pending, and at most every
+        SELF_UPDATE_ENTITY_REFRESH_SECONDS. Core refreshes that entity every
+        6 hours on its own, so without this the row would come back as "Update
+        available" (with an Update now button) once the confirming window ends.
+        The image-update entity of a container is refreshed by core's
+        60-second poll and needs no help."""
+        if rec.state != "confirming":
+            return False
+        state = self.hass.states.get(rec.entity)
+        if state is None or state.state != "on":
+            return False
+        reg_entry = entity_reg.async_get(rec.entity)
+        if reg_entry is None or not _is_server_device(device_reg, reg_entry.device_id):
+            return False
+        now = time.monotonic()
+        if (
+            rec.refresh_asked_mono is not None
+            and now - rec.refresh_asked_mono < SELF_UPDATE_ENTITY_REFRESH_SECONDS
+        ):
+            return False
+        rec.refresh_asked_mono = now
+        return True
+
+    async def _async_refresh_entity(self, entity_id: str) -> None:
+        """Ask core to refresh one entity. Best effort: a failure only means
+        the row waits for core's own refresh."""
+        try:
+            await self.hass.services.async_call(
+                "homeassistant", "update_entity", {"entity_id": entity_id}, blocking=True
+            )
+        except Exception as err:  # noqa: BLE001 - best effort
+            _LOGGER.debug("%s: could not refresh %s: %s", SENSOR_TROUBLE, entity_id, err)
+
     def _fail_update(self, rec: _UpdateRecord, reason: str) -> None:
         rec.state, rec.reason = "failed", reason
         _LOGGER.warning(
@@ -1854,6 +1900,9 @@ class PortainerTroubleCoordinator(DataUpdateCoordinator[list[dict]]):
         for entity_id, rec in list(self.updates.items()):
             if not self._observe_update(rec, device_reg):
                 del self.updates[entity_id]
+        for rec in self.updates.values():
+            if self._server_entity_needs_refresh(rec, entity_reg, device_reg):
+                self.hass.async_create_task(self._async_refresh_entity(rec.entity))
         # An entity being followed comes first, so a second entity that stands
         # for the same container never makes a second row.
         ordered = [e for e in self.updates] + [e for e in discovered if e not in self.updates]
