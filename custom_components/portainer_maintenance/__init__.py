@@ -145,11 +145,13 @@ from .sensor import (
     _endpoint_reclaimable_entity,
     _endpoint_volume_usage_entity,
     _endpoint_volumes_prune_button,
+    _is_server_device,
     _looks_like_bare_digest,
     _portainer_component,
     _portainer_entity_ids,
     _PORTAINER_MANUAL_STEPS,
     _portainer_subject,
+    _server_container_device,
     _stack_info,
     _walk_to_root,
 )
@@ -947,6 +949,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # stopped. Applies to every caller -- the dashboard, the blueprint's
         # notification action, scripts.
         portainer_component = _portainer_component(hass, entity_reg, container_device_id)
+        if portainer_component is None and _is_server_device(device_reg, container_device_id):
+            portainer_component = "server"  # core's `server_update` entity
         if portainer_component is not None:
             raise HomeAssistantError(
                 f"{_portainer_subject(host_name, portainer_component)} can't be updated with "
@@ -1059,6 +1063,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         container_device_id = reg_entry.device_id if reg_entry else None
         if container_device_id is None:
             raise ValueError(f"No device found for entity '{update_entity}'")
+
+        # Core's `server_update` entity is on its Server device: the container
+        # it updates is the Portainer server container under the same entry.
+        if _is_server_device(device_reg, container_device_id):
+            server_device_id = container_device_id
+            container_device_id = _server_container_device(
+                hass, entity_reg, device_reg, server_device_id
+            )
+            if container_device_id is None:
+                raise HomeAssistantError(
+                    f"'{update_entity}' is Portainer's server update, but there is no single "
+                    f"Portainer server container under {_device_name(device_reg, server_device_id)} "
+                    f"to update. {_PORTAINER_MANUAL_STEPS}"
+                )
 
         component = _portainer_component(hass, entity_reg, container_device_id)
         if component is None:
