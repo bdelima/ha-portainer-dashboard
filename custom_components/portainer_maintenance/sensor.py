@@ -109,6 +109,13 @@ CLEANUP_UNAVAILABLE = "unavailable"
 # the container/image counts Cleanup reads are only right again after that
 # next read. 90 s is one core poll plus a margin.
 CLEANUP_HOLD_SETTLE_SECONDS = 90
+# (1.4.0) How long a host whose numbers disagree (the image and container
+# counts say there are unused images, the byte-accurate reclaimable figure says
+# nothing can be reclaimed) stays "computing" before the count is believed: a
+# second read this much later must still show the disagreement. Long enough
+# that two of core's sensors read at different moments cannot fake it, short
+# enough that the Prune buttons are not kept waiting.
+CLEANUP_CONFLICT_SETTLE_SECONDS = 20
 
 
 # ---------------------------------------------------------------------------
@@ -2304,6 +2311,16 @@ class PortainerCleanupCoordinator(DataUpdateCoordinator[list[dict]]):
     image the stack is about to start again. The numbers returned are the raw
     ones as before; `status` is what tells the webapp not to use them.
 
+    A ready host whose numbers disagree (unused images by the counts, nothing
+    reclaimable by the byte-accurate figure) is "computing" too, for
+    CLEANUP_CONFLICT_SETTLE_SECONDS from the first read that showed it. If the
+    disagreement is still there at the read after that, the count is believed:
+    the host becomes ready (so it is counted, and notified, from then on) and
+    the webapp offers the image prunes at once. It is judged here, not in the
+    webapp, so it does not depend on how long a browser tab has been open, and
+    the sensor never reports a number the webapp then holds back. The first
+    read that no longer shows the disagreement forgets it.
+
     Event driven, with a backstop. A change to any of a host's three source
     sensors re-reads everything after CLEANUP_DEBOUNCE_SECONDS (one timer for a
     burst, not extended by later changes), so a host becomes ready, and the
@@ -2325,6 +2342,9 @@ class PortainerCleanupCoordinator(DataUpdateCoordinator[list[dict]]):
         self._settle_until: dict[str, float] = {}
         # endpoints that were held at the previous read
         self._prev_active: set[str] = set()
+        # endpoint device_id -> loop time of the first read that showed its
+        # numbers disagreeing; dropped by the first read that does not.
+        self._conflict_since: dict[str, float] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
         self._timer: CALLBACK_TYPE | None = None
         self._timer_due = 0.0
@@ -2480,6 +2500,7 @@ class PortainerCleanupCoordinator(DataUpdateCoordinator[list[dict]]):
             host: until for host, until in self._settle_until.items() if until > now_loop and host not in active
         }
         held = active | set(self._settle_until)
+        conflict_due: list[float] = []
 
         for endpoint_device_id in _discover_endpoint_devices(entity_reg, device_reg):
             host = _device_name(device_reg, endpoint_device_id) or "unknown host"
@@ -2520,6 +2541,23 @@ class PortainerCleanupCoordinator(DataUpdateCoordinator[list[dict]]):
             else:
                 status = CLEANUP_COMPUTING
 
+            # The counts say there are unused images but nothing is reclaimable.
+            conflict = (
+                status == CLEANUP_READY
+                and images_count != 0
+                and not reclaimable_unavailable
+                and unused_estimate is not None
+                and unused_estimate > 0
+                and not (reclaimable_mib is not None and reclaimable_mib > 0)
+            )
+            if conflict:
+                since = self._conflict_since.setdefault(endpoint_device_id, now_loop)
+                if now_loop - since < CLEANUP_CONFLICT_SETTLE_SECONDS:
+                    status = CLEANUP_COMPUTING
+                    conflict_due.append(since + CLEANUP_CONFLICT_SETTLE_SECONDS)
+            else:
+                self._conflict_since.pop(endpoint_device_id, None)
+
             item = {
                 "host": host,
                 "device_id": endpoint_device_id,
@@ -2539,9 +2577,13 @@ class PortainerCleanupCoordinator(DataUpdateCoordinator[list[dict]]):
 
         self._watched = watched
         self._unavailable_hosts &= hosts_seen
-        # Read again once the first settle period is over.
-        if self._settle_until:
-            self._schedule_scan(max(0.0, min(self._settle_until.values()) - now_loop) + 1)
+        for gone in set(self._conflict_since) - hosts_seen:
+            self._conflict_since.pop(gone, None)
+        # Read again once the first settle period is over, and once the first
+        # disagreement has lasted long enough to be believed.
+        due = list(self._settle_until.values()) + conflict_due
+        if due:
+            self._schedule_scan(max(0.0, min(due) - now_loop) + 1)
         return found
 
 
